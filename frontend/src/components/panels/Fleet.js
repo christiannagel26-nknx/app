@@ -56,6 +56,25 @@ export default function Fleet() {
       sfx.cash();
       const s = data.summary;
       toast.success(`+ ${euro(s.net)} netto · +${s.xp_gain} XP${s.levels_gained ? " · LEVEL UP!" : ""}`);
+      // Incident?
+      if (s.incident) {
+        setTimeout(() => {
+          sfx.error();
+          toast.error(`⚠ ${s.incident.name}: −${euro(s.incident_cost)}${s.incident.punkte ? ` · +${s.incident.punkte} Punkt` : ""}${s.incident.condition_dmg ? ` · −${s.incident.condition_dmg}% Zustand` : ""}`);
+        }, 400);
+      }
+      // Partner event
+      if (s.partner_event) {
+        const pe = s.partner_event;
+        setTimeout(() => {
+          if (pe.completed_contract) {
+            sfx.levelUp();
+            toast.success(`🤝 Partner-Vertrag erfüllt! Bonus: ${euro(pe.bonus)} · Zufriedenheit ${pe.satisfaction}%`, { duration: 6000 });
+          } else {
+            toast.info(`🤝 Partner-Fortschritt: ${pe.completed} / ${pe.target}`);
+          }
+        }, 800);
+      }
       if (s.levels_gained) {
         sfx.levelUp();
         window.dispatchEvent(new CustomEvent("spedition:levelup", { detail: s }));
@@ -173,10 +192,16 @@ export default function Fleet() {
             <div className="mb-3">
               <div className="uc-label mb-1">Fahrer</div>
               {t.driver ? (
-                <div className="flex items-center justify-between border border-slate-800 rounded-sm p-2 bg-[#0f131c]">
+                <div className={`flex items-center justify-between border rounded-sm p-2 bg-[#0f131c] ${t.driver.licensed === false ? "border-red-800" : "border-slate-800"}`}>
                   <div>
-                    <div className="font-bold text-sm" style={{ fontFamily: "Space Grotesk" }}>
+                    <div className="font-bold text-sm flex items-center gap-2" style={{ fontFamily: "Space Grotesk" }}>
                       {t.driver.name}
+                      {t.driver.licensed === false && (
+                        <span className="badge badge-red" data-testid={`no-license-${t.id}`}>Kein Führerschein</span>
+                      )}
+                      {(t.driver.punkte || 0) > 0 && t.driver.licensed !== false && (
+                        <span className="badge badge-amber" data-testid={`punkte-${t.id}`}>{t.driver.punkte} Punkt{t.driver.punkte !== 1 ? "e" : ""}</span>
+                      )}
                     </div>
                     <div className="text-xs text-slate-500">
                       {t.driver.style} · Erf. {t.driver.experience} · {euro(t.driver.wage)}/h

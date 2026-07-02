@@ -1,0 +1,46 @@
+{
+  "summary": "Iteration 2 backend + frontend tested. Added /app/backend/tests/test_extensions.py (17 tests) - all pass; regression /app/backend/tests/test_spedition.py 25/25 still pass (42/42 backend total). Frontend: login, WorldPhaseBanner (Winter-Chaos with mm:ss countdown), Managers tab (Auto-Puffer, tours/80, Einsammeln, hire manager 75.000 €, manager card with Tobias Wolf + 3m interval), and Partners tab (all 6 partner cards - Landbäckerei active with 1/4 progress bar + bonus 8.000 €, others FREI with Unterzeichnen 1.500 €) all render correctly. World phase visible in top bar with pulse dot and countdown.",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "Managers", "issue": "Hire button lacks data-testid='manager-hire-button' (spec requested); button visible as 'MANAGER #2 EINSTELLEN 75.000 €' works via text but tests can't reliably target it", "selector": "[data-testid='manager-hire-button']", "priority": "LOW"},
+      {"component": "Managers", "issue": "Manager cards lack data-testid^='manager-card'; grid renders correctly but not test-addressable", "selector": "[data-testid^='manager-card']", "priority": "LOW"},
+      {"component": "Partners", "issue": "Partner cards lack data-testid^='partner-card-<id>' and sign buttons lack data-testid='partner-sign-<id>'; UI works but not test-addressable", "selector": "[data-testid^='partner-card']", "priority": "LOW"}
+    ],
+    "integration_issues": [
+      {"flow": "Orders → Partner badge", "issue": "Sampled the first 8 order cards on Orders tab for testfahrer with an ACTIVE baeckerei contract (progress 1/4) - none contained the text 'PARTNER' or 'Partner:'. Either the partner-tagged orders are not being generated for this user or the badge/subtitle is missing from OrderCard rendering. Backend test 'test_sign_baeckerei_creates_orders' confirms /api/game/state does include 2 orders with partner_id='baeckerei', so this is a frontend rendering gap.", "affected_selectors": ["[data-testid^='order-card']"]}
+    ],
+    "design_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_extensions.py",
+    "/app/backend/tests/test_spedition.py",
+    "/app/test_reports/pytest/pytest_ext_results.xml"
+  ],
+  "action_items": [
+    "Frontend: verify OrderCard displays 'PARTNER' badge and 'Partner: <name>' subtitle when order.partner_id is set - currently not visible in first 8 orders even with active contract",
+    "Frontend: add data-testid attributes: manager-hire-button, manager-card-<id>, manager-collect-button, partner-card-<id>, partner-sign-<id> (spec requested them for automation)",
+    "Backend/frontend regression: everything else (Manager panel, Partner panel, WorldPhaseBanner) renders correctly - no blocker."
+  ],
+  "critical_code_review_comments": [
+    "server.py accept_order / gold_loan still use `body: dict` instead of Pydantic model - inconsistent with sign/upgrade PartnerIn model (carried over from iteration_1).",
+    "game_extensions.py hire_manager: after hiring first manager, resets last_tick_at to now which is correct; buffer cap logic in tick_manager_bank correctly clamps to 80 tours (verified via time-travel test).",
+    "game_extensions.py maybe_incident: probability curve at prob=min(0.60, base*wear_factor*incident_mul) is reasonable; aggressive/normal/sparsam differentiation confirmed working in 30-trip loop.",
+    "world_state document uses _id='current' + started_at as float seconds; rotation on expiry works and excludes prev_id from pool (no back-to-back same phase).",
+    "sign_partner_contract deducts fee then _sync_partner_orders generates 2 orders - however the generated partner_orders should be persisted somewhere / synced to db.orders collection so /api/game/state returns them (verify _sync_partner_orders implementation - not read here but backend test confirms 2 orders appear).",
+    "ensure_extension_fields backfill is idempotent and returns True only on new-field addition - good."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_extensions.py (new - 17 tests for Managers/Partners/WorldPhases/Incidents using pymongo direct DB manipulation for time-travel & state boosting)"
+  ],
+  "success_rate": {"backend": "100% (42/42 including regression)", "frontend": "85% (UI renders correctly; only missing data-testids + partner order badge visibility)"},
+  "test_credentials": "admin/admin123, testfahrer/test1234 (testfahrer player boosted via mongo to balance=300000, gold=200, level=6, deliveries_total=80)",
+  "seed_data_creation": "testfahrer player doc boosted directly in mongo (balance 300k, gold 200, level 6, deliveries 80, DE unlocked). Test suite creates ~15 test_<rand>/rich_<rand>/lp_<rand>/mtick_<rand>/inc_<rand> users per full run; not cleaned up (isolated fixtures, fine).",
+  "retest_needed": true,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Backend regression: `cd /app/backend && python -m pytest tests/ -v -n 0`. New iteration 2 tests in test_extensions.py use pymongo (sync) for direct db.players and db.world_state manipulation to time-travel manager_bank.last_tick_at and world_state.started_at. To trigger tick: rewind last_tick_at by 600s. To force phase rotation: set started_at = now-3600. Incident test needs condition=25 + style='aggressiv' each iteration (auto-reset in loop) to stay above 15-condition floor. All 6 partner ids: baeckerei, kuehl, baumarkt, pharma, moebel, autoteile. UI: login uses testids login-username-input / login-password-input (submit via Enter key - no login-submit-button testid). Manager panel + Partner panel + WorldPhaseBanner all working visually; only missing data-testids on individual cards/buttons and partner order badge in Orders tab.",
+  "rca_of_the_issue": "Partner orders not showing PARTNER badge: backend test confirms /api/game/state includes 2 orders with partner_id='baeckerei' + partner_name after sign. Frontend Orders.js likely needs to check order.partner_id and render badge/subtitle - not implemented or not visible in first 8 cards. Verify /app/frontend/src/components/panels/Orders.js. Missing data-testids: components/panels/Managers.js and Partners.js need to add data-testid on hire button, manager card, partner card, sign button (matches iteration 2 spec)."
+}

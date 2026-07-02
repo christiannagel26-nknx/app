@@ -81,12 +81,20 @@ export default function Orders() {
                   <div className="font-bold text-lg mt-1" style={{ fontFamily: "Space Grotesk" }}>
                     {o.origin} <ArrowRight size={16} className="inline mx-1" /> {o.destination}
                   </div>
+                  {o.partner_id && (
+                    <div className="mt-1 text-xs text-amber-500" data-testid={`partner-tag-${o.id}`}>
+                      🤝 Partner: {o.partner_name}
+                    </div>
+                  )}
                 </div>
                 {o.express && (
                   <div className="badge badge-amber flex items-center gap-1" data-testid="badge-express">
                     <Lightning size={10} weight="fill" />
                     EIL
                   </div>
+                )}
+                {o.partner_id && !o.express && (
+                  <div className="badge badge-petrol">PARTNER</div>
                 )}
               </div>
               <div className="text-sm text-slate-400 mb-3">

@@ -12,6 +12,8 @@ import {
   SignOut,
   CoinVertical,
   Lightning,
+  Handshake,
+  Robot,
 } from "@phosphor-icons/react";
 import { euro, num } from "@/lib/format";
 import Overview from "@/components/panels/Overview";
@@ -21,7 +23,10 @@ import Drivers from "@/components/panels/Drivers";
 import MapPanel from "@/components/panels/MapPanel";
 import Leaderboard from "@/components/panels/Leaderboard";
 import World from "@/components/panels/World";
+import Managers from "@/components/panels/Managers";
+import Partners from "@/components/panels/Partners";
 import LevelUpModal from "@/components/LevelUpModal";
+import WorldPhaseBanner from "@/components/WorldPhaseBanner";
 import { sfx } from "@/lib/sfx";
 
 const TABS = [
@@ -29,6 +34,8 @@ const TABS = [
   { id: "orders", label: "Aufträge", icon: Package },
   { id: "fleet", label: "Flotte", icon: Truck },
   { id: "drivers", label: "Fahrer", icon: UserGear },
+  { id: "managers", label: "Manager", icon: Robot },
+  { id: "partners", label: "Partner", icon: Handshake },
   { id: "map", label: "Karte", icon: MapTrifold },
   { id: "world", label: "Länder", icon: Globe },
   { id: "leaderboard", label: "Rangliste", icon: Trophy },
@@ -73,6 +80,7 @@ export default function Dashboard() {
           </div>
 
           <div className="flex items-center gap-3 sm:gap-6 flex-wrap justify-end">
+            <WorldPhaseBanner />
             <Stat
               testid="topbar-balance"
               label="Guthaben"
@@ -142,6 +150,8 @@ export default function Dashboard() {
         {tab === "orders" && <Orders />}
         {tab === "fleet" && <Fleet />}
         {tab === "drivers" && <Drivers />}
+        {tab === "managers" && <Managers />}
+        {tab === "partners" && <Partners />}
         {tab === "map" && <MapPanel />}
         {tab === "world" && <World />}
         {tab === "leaderboard" && <Leaderboard />}

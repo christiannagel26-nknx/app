@@ -50,6 +50,26 @@ from game_logic import (
     city_country,
     CITIES,
 )
+from game_extensions import (
+    get_or_rotate_world_phase,
+    phase_effects,
+    phase_public,
+    ensure_extension_fields,
+    tick_manager_bank,
+    collect_managers,
+    hire_manager,
+    hire_manager_price,
+    MANAGER_CONFIG,
+    partner_public,
+    sign_partner_contract,
+    upgrade_partner,
+    apply_partner_delivery,
+    generate_partner_orders,
+    maybe_incident,
+    PARTNERS,
+    PARTNER_STAGES,
+    WORLD_PHASES,
+)
 
 logger = logging.getLogger("spedition")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s - %(message)s")
@@ -193,6 +213,10 @@ async def get_constants():
         "truck_types": TRUCK_TYPES,
         "cargo_types": CARGO_TYPES,
         "config": G,
+        "partners": PARTNERS,
+        "partner_stages": PARTNER_STAGES,
+        "world_phases": WORLD_PHASES,
+        "manager_config": MANAGER_CONFIG,
     }
 
 
@@ -202,40 +226,90 @@ async def _process_completed_trips(player: dict) -> list[dict]:
     return []
 
 
-async def _refresh_orders_if_needed(player: dict, force: bool = False):
-    count = await db.orders.count_documents({"user_id": player["user_id"], "consumed": False})
+async def _refresh_orders_if_needed(player: dict, world_effects: dict, force: bool = False):
+    count = await db.orders.count_documents({"user_id": player["user_id"], "consumed": False, "partner_id": None})
     if count < 6 or force:
-        # Remove expired orders
+        # Remove expired non-partner orders
         now = now_ts()
-        await db.orders.delete_many({"user_id": player["user_id"], "consumed": False, "expires_at": {"$lt": now}})
-        remaining = await db.orders.count_documents({"user_id": player["user_id"], "consumed": False})
+        await db.orders.delete_many({"user_id": player["user_id"], "consumed": False, "expires_at": {"$lt": now}, "partner_id": None})
+        remaining = await db.orders.count_documents({"user_id": player["user_id"], "consumed": False, "partner_id": None})
         needed = G["max_open_orders"] - remaining
         if needed > 0:
-            new = generate_orders(player, needed)
+            new = generate_orders(player, needed, world_effects=world_effects)
             for o in new:
                 o["user_id"] = player["user_id"]
                 o["consumed"] = False
+                o["partner_id"] = None
             if new:
                 await db.orders.insert_many(new)
+
+
+async def _sync_partner_orders(player: dict, world_effects: dict):
+    """Ensure exactly the right partner orders exist for each active contract."""
+    partners = player.get("partners", {}) or {}
+    active_partner_ids = [pid for pid, ps in partners.items() if ps.get("active")]
+    # Delete partner orders whose contract is no longer active
+    await db.orders.delete_many({
+        "user_id": player["user_id"],
+        "consumed": False,
+        "partner_id": {"$nin": active_partner_ids + [None]},
+    })
+    # Remove expired partner orders
+    now = now_ts()
+    await db.orders.delete_many({
+        "user_id": player["user_id"],
+        "consumed": False,
+        "partner_id": {"$ne": None},
+        "expires_at": {"$lt": now},
+    })
+    # Refill each active partner up to 2 open orders
+    for pid in active_partner_ids:
+        count = await db.orders.count_documents({
+            "user_id": player["user_id"],
+            "consumed": False,
+            "partner_id": pid,
+        })
+        if count < 2:
+            # generate top-up
+            player_copy = {**player, "partners": {pid: partners[pid]}}
+            new_orders = generate_partner_orders(player_copy, world_effects)
+            new_orders = new_orders[: (2 - count)]
+            for o in new_orders:
+                o["user_id"] = player["user_id"]
+            if new_orders:
+                await db.orders.insert_many(new_orders)
 
 
 @api.get("/game/state")
 async def game_state(user: dict = Depends(get_current_user)):
     player = await get_player(user["id"])
-    # Ensure driver market
+    changed = ensure_extension_fields(player)
+    # World phase
+    phase_doc = await get_or_rotate_world_phase(db)
+    effects = phase_effects(phase_doc)
+    # Manager tick
+    tours_added = tick_manager_bank(player, effects)
+    if tours_added > 0:
+        changed = True
+    # Driver market refresh
     if now_ts() - player.get("last_market_refresh", 0) > 300:
         applicants = generate_driver_applicants(G["driver_market_size"])
         player["driver_market"] = applicants
         player["last_market_refresh"] = now_ts()
+        changed = True
+    if changed:
         await save_player(player)
-    await _refresh_orders_if_needed(player)
-    orders_docs = await db.orders.find({"user_id": user["id"], "consumed": False}).to_list(50)
+    await _refresh_orders_if_needed(player, effects)
+    await _sync_partner_orders(player, effects)
+    orders_docs = await db.orders.find({"user_id": user["id"], "consumed": False}).to_list(60)
     for o in orders_docs:
         o.pop("_id", None)
     return {
         "player": player_to_public(player),
         "orders": orders_docs,
         "driver_market": player.get("driver_market", []),
+        "world_phase": phase_public(phase_doc),
+        "partners": partner_public(player),
         "server_time": now_ts(),
     }
 
@@ -247,6 +321,7 @@ async def accept_order(order_id: str, body: dict, user: dict = Depends(get_curre
     if not truck_id:
         raise HTTPException(400, detail="truck_id fehlt")
     player = await get_player(user["id"])
+    ensure_extension_fields(player)
     order = await db.orders.find_one({"id": order_id, "user_id": user["id"], "consumed": False})
     if not order:
         raise HTTPException(404, detail="Auftrag nicht mehr verfügbar")
@@ -257,13 +332,16 @@ async def accept_order(order_id: str, body: dict, user: dict = Depends(get_curre
         raise HTTPException(400, detail="LKW ist bereits unterwegs")
     if not truck.get("driver"):
         raise HTTPException(400, detail="LKW hat keinen Fahrer")
+    if not truck["driver"].get("licensed", True):
+        raise HTTPException(400, detail="Fahrer hat keinen Führerschein - bitte ersetzen")
     if truck["cargo_type"] != order["cargo_type"]:
         raise HTTPException(400, detail="LKW-Typ passt nicht zur Frachtart")
     if truck["condition"] < 15:
         raise HTTPException(400, detail="LKW zu beschädigt - bitte reparieren")
-    # start trip
-    start_trip(player, truck, order)
-    # mark order consumed
+    # Apply world effects on trip
+    phase_doc = await get_or_rotate_world_phase(db)
+    effects = phase_effects(phase_doc)
+    start_trip(player, truck, order, world_effects=effects)
     await db.orders.update_one({"id": order_id, "user_id": user["id"]}, {"$set": {"consumed": True}})
     await save_player(player)
     return {"ok": True, "trip": truck["trip"]}
@@ -272,9 +350,11 @@ async def accept_order(order_id: str, body: dict, user: dict = Depends(get_curre
 @api.post("/orders/refresh")
 async def refresh_orders(user: dict = Depends(get_current_user)):
     player = await get_player(user["id"])
-    # Cost: small refresh cost 500€ optional; free for MVP
-    await db.orders.delete_many({"user_id": user["id"], "consumed": False})
-    await _refresh_orders_if_needed(player, force=True)
+    ensure_extension_fields(player)
+    phase_doc = await get_or_rotate_world_phase(db)
+    effects = phase_effects(phase_doc)
+    await db.orders.delete_many({"user_id": user["id"], "consumed": False, "partner_id": None})
+    await _refresh_orders_if_needed(player, effects, force=True)
     return {"ok": True}
 
 
@@ -282,6 +362,7 @@ async def refresh_orders(user: dict = Depends(get_current_user)):
 @api.post("/trucks/{truck_id}/collect")
 async def collect_trip(truck_id: str, user: dict = Depends(get_current_user)):
     player = await get_player(user["id"])
+    ensure_extension_fields(player)
     truck = next((t for t in player["trucks"] if t["id"] == truck_id), None)
     if not truck:
         raise HTTPException(404, detail="LKW nicht gefunden")
@@ -289,7 +370,14 @@ async def collect_trip(truck_id: str, user: dict = Depends(get_current_user)):
         raise HTTPException(400, detail="Kein aktiver Trip")
     if not is_trip_complete(truck["trip"]):
         raise HTTPException(400, detail="Trip noch nicht abgeschlossen")
-    summary = complete_trip(player, truck)
+    phase_doc = await get_or_rotate_world_phase(db)
+    effects = phase_effects(phase_doc)
+    summary = complete_trip(
+        player, truck,
+        world_effects=effects,
+        on_partner_delivery=apply_partner_delivery,
+        on_incident_roll=maybe_incident,
+    )
     await save_player(player)
     return {"ok": True, "summary": summary}
 
@@ -297,6 +385,7 @@ async def collect_trip(truck_id: str, user: dict = Depends(get_current_user)):
 @api.post("/trucks/{truck_id}/skip")
 async def skip_trip(truck_id: str, user: dict = Depends(get_current_user)):
     player = await get_player(user["id"])
+    ensure_extension_fields(player)
     if player["gold"] < 10:
         raise HTTPException(400, detail="Nicht genug Gold (10 benötigt)")
     truck = next((t for t in player["trucks"] if t["id"] == truck_id), None)
@@ -305,7 +394,14 @@ async def skip_trip(truck_id: str, user: dict = Depends(get_current_user)):
     player["gold"] -= 10
     # force finish
     truck["trip"]["started_at"] = now_ts() - truck["trip"]["duration_sec"]
-    summary = complete_trip(player, truck)
+    phase_doc = await get_or_rotate_world_phase(db)
+    effects = phase_effects(phase_doc)
+    summary = complete_trip(
+        player, truck,
+        world_effects=effects,
+        on_partner_delivery=apply_partner_delivery,
+        on_incident_roll=maybe_incident,
+    )
     await save_player(player)
     return {"ok": True, "summary": summary}
 
@@ -425,6 +521,8 @@ async def assign_driver(truck_id: str, payload: AssignDriverIn, user: dict = Dep
             "style": d["style"],
             "wage": d["wage"],
             "deliveries_since_raise": 0,
+            "punkte": 0,
+            "licensed": True,
             "hired_at": now_iso(),
         }
         # remove from market
@@ -443,6 +541,61 @@ async def refresh_driver_market(user: dict = Depends(get_current_user)):
     player["last_market_refresh"] = now_ts()
     await save_player(player)
     return {"ok": True}
+
+
+# --------------------- Managers ---------------------
+@api.post("/managers/hire")
+async def hire_manager_endpoint(user: dict = Depends(get_current_user)):
+    player = await get_player(user["id"])
+    ensure_extension_fields(player)
+    result = hire_manager(player)
+    if not result.get("ok"):
+        raise HTTPException(400, detail=result.get("reason", "Fehler"))
+    await save_player(player)
+    return result
+
+
+@api.post("/managers/collect")
+async def collect_managers_endpoint(user: dict = Depends(get_current_user)):
+    player = await get_player(user["id"])
+    ensure_extension_fields(player)
+    # Ensure any accrued time is ticked before collect
+    phase_doc = await get_or_rotate_world_phase(db)
+    tick_manager_bank(player, phase_effects(phase_doc))
+    result = collect_managers(player)
+    await save_player(player)
+    return {"ok": True, **result}
+
+
+# --------------------- Partners ---------------------
+class PartnerIn(BaseModel):
+    partner_id: str
+
+
+@api.post("/partners/sign")
+async def sign_partner(payload: PartnerIn, user: dict = Depends(get_current_user)):
+    player = await get_player(user["id"])
+    ensure_extension_fields(player)
+    res = sign_partner_contract(player, payload.partner_id)
+    if not res.get("ok"):
+        raise HTTPException(400, detail=res.get("reason", "Fehler"))
+    # Immediately populate partner orders
+    phase_doc = await get_or_rotate_world_phase(db)
+    effects = phase_effects(phase_doc)
+    await save_player(player)
+    await _sync_partner_orders(player, effects)
+    return res
+
+
+@api.post("/partners/upgrade")
+async def upgrade_partner_endpoint(payload: PartnerIn, user: dict = Depends(get_current_user)):
+    player = await get_player(user["id"])
+    ensure_extension_fields(player)
+    res = upgrade_partner(player, payload.partner_id)
+    if not res.get("ok"):
+        raise HTTPException(400, detail=res.get("reason", "Fehler"))
+    await save_player(player)
+    return res
 
 
 # --------------------- Countries / cities ---------------------

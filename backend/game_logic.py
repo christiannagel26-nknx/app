@@ -82,6 +82,8 @@ def starter_driver() -> dict:
         "style": "normal",
         "wage": 15,
         "deliveries_since_raise": 0,
+        "punkte": 0,
+        "licensed": True,
         "hired_at": now_iso(),
     }
 
@@ -129,7 +131,9 @@ def level_xp_threshold(level: int) -> int:
 
 # ---------------------- Order generation ----------------------
 
-def generate_orders(player: dict, count: int = 12) -> list:
+def generate_orders(player: dict, count: int = 12, world_effects: dict | None = None) -> list:
+    world_effects = world_effects or {}
+    payout_mul = world_effects.get("payout_multiplier", 1.0)
     unlocked_cities = [c for c in player["unlocked_cities"] if c in CITIES]
     if len(unlocked_cities) < 2:
         return []
@@ -149,7 +153,7 @@ def generate_orders(player: dict, count: int = 12) -> list:
         tons = random.randint(8, 24)
         rate = CARGO_TYPES[cargo]["rate_per_km"]
         # payout roughly rate * km * (1 + tons/60) * random
-        payout = distance * rate * (1 + tons / 60.0) * random.uniform(0.9, 1.15)
+        payout = distance * rate * (1 + tons / 60.0) * random.uniform(0.9, 1.15) * payout_mul
         # Eilauftrag chance
         express = random.random() < 0.12
         if express:
@@ -177,7 +181,8 @@ def generate_orders(player: dict, count: int = 12) -> list:
 
 # ---------------------- Trip mechanics ----------------------
 
-def start_trip(player: dict, truck: dict, order: dict) -> dict:
+def start_trip(player: dict, truck: dict, order: dict, world_effects: dict | None = None) -> dict:
+    world_effects = world_effects or {}
     speed_kmh = compute_truck_speed(truck)
     # in-game: 15 km / real second, but also apply truck speed relative
     # duration_sec: distance_km / (km_per_sec) * time_stretch, scaled by truck speed relative to base 90 km/h
@@ -186,9 +191,9 @@ def start_trip(player: dict, truck: dict, order: dict) -> dict:
     duration_sec = (order["distance_km"] / G["km_per_sec"]) * G["time_stretch"] * relative
     # ensure minimum 20s
     duration_sec = max(20.0, duration_sec)
-    fuel_cost = order["distance_km"] * G["fuel_cost_per_km"]
-    driver_wage_cost = (duration_sec / 3600.0) * G["driver_wage_per_hour"] * 60  # scaled up
-    wear = order["distance_km"] / 100.0 * G["wear_per_100km"]
+    fuel_cost = order["distance_km"] * G["fuel_cost_per_km"] * world_effects.get("fuel_multiplier", 1.0)
+    driver_wage_cost = (duration_sec / 3600.0) * G["driver_wage_per_hour"] * 60 * world_effects.get("wage_multiplier", 1.0)
+    wear = order["distance_km"] / 100.0 * G["wear_per_100km"] * world_effects.get("wear_multiplier", 1.0)
     trip = {
         "order_id": order["id"],
         "origin": order["origin"],
@@ -208,6 +213,8 @@ def start_trip(player: dict, truck: dict, order: dict) -> dict:
         "started_at": now_ts(),
         "duration_sec": duration_sec,
         "express": order.get("express", False),
+        "partner_id": order.get("partner_id"),
+        "partner_name": order.get("partner_name"),
     }
     truck["trip"] = trip
     return trip
@@ -225,13 +232,33 @@ def is_trip_complete(trip: dict) -> bool:
     return trip_progress(trip) >= 1.0
 
 
-def complete_trip(player: dict, truck: dict) -> dict:
-    """Complete the truck's trip, apply money/xp changes to player. Returns summary dict."""
+def complete_trip(player: dict, truck: dict, world_effects: dict | None = None, on_partner_delivery=None, on_incident_roll=None) -> dict:
+    """Complete the truck's trip, apply money/xp changes to player. Returns summary dict.
+
+    on_partner_delivery: callback(player, partner_id) -> dict  (partner contract event)
+    on_incident_roll:    callback(driver, truck, world_effects) -> incident|None
+    """
+    world_effects = world_effects or {}
     trip = truck["trip"]
     payout = trip["payout"]
     fuel = trip["fuel_cost"]
     wage = trip["wage_cost"]
     net = payout - fuel - wage
+    # Incident roll (before payout applied so cost can absorb net)
+    incident = None
+    if on_incident_roll is not None and truck.get("driver"):
+        incident = on_incident_roll(truck["driver"], truck, world_effects)
+    incident_cost = 0
+    if incident:
+        incident_cost = incident["cost"]
+        net -= incident_cost
+        truck["condition"] = max(0.0, truck["condition"] - incident.get("condition_dmg", 0))
+        # driver punkte
+        d = truck.get("driver")
+        if d and incident.get("punkte"):
+            d["punkte"] = d.get("punkte", 0) + incident["punkte"]
+            if d["punkte"] >= 3:
+                d["licensed"] = False
     player["balance"] += net
     player["revenue_total"] += payout
     player["profit_total"] += net
@@ -251,13 +278,23 @@ def complete_trip(player: dict, truck: dict) -> dict:
         player["level"] += 1
         player["gold"] += G["gold_per_level"]
         levels_gained += 1
-    # Truck condition
+    # Truck condition wear
     truck["condition"] = max(0.0, truck["condition"] - trip["wear"])
+    # Driver deliveries counter
+    if truck.get("driver"):
+        truck["driver"]["deliveries_since_raise"] = truck["driver"].get("deliveries_since_raise", 0) + 1
+    # Partner delivery event
+    partner_event = None
+    if on_partner_delivery is not None and trip.get("partner_id"):
+        partner_event = on_partner_delivery(player, trip["partner_id"])
     truck["trip"] = None
     return {
         "payout": payout,
         "fuel_cost": fuel,
         "wage_cost": wage,
+        "incident_cost": incident_cost,
+        "incident": incident,
+        "partner_event": partner_event,
         "net": net,
         "xp_gain": xp_gain,
         "gold_gain": gold_gain,
