@@ -83,10 +83,14 @@ async def check_brute_force(db, ip: str, username: str) -> None:
     rec = await db.login_attempts.find_one({"identifier": identifier})
     if rec and rec.get("count", 0) >= 5:
         last = rec.get("last_attempt")
-        if last and (now - last).total_seconds() < 15 * 60:
-            raise HTTPException(
-                status_code=429, detail="Zu viele Anmeldeversuche. Bitte warte 15 Minuten."
-            )
+        if last is not None:
+            # motor may return naive datetime - normalise to UTC-aware
+            if isinstance(last, datetime) and last.tzinfo is None:
+                last = last.replace(tzinfo=timezone.utc)
+            if (now - last).total_seconds() < 15 * 60:
+                raise HTTPException(
+                    status_code=429, detail="Zu viele Anmeldeversuche. Bitte warte 15 Minuten."
+                )
 
 
 async def register_failed_attempt(db, ip: str, username: str):

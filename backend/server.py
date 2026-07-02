@@ -131,18 +131,31 @@ async def register(payload: RegisterIn, request: Request, response: Response):
     }
 
 
+def _client_ip(request: Request) -> str:
+    """Extract the real client IP even behind Kubernetes ingress.
+    Falls back to the peer host and lastly 'unknown'."""
+    fwd = request.headers.get("x-forwarded-for", "")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
 @api.post("/auth/login")
 async def login(payload: LoginIn, request: Request, response: Response):
     if payload.honeypot:
         raise HTTPException(400, detail="Ungültige Anfrage")
     uname = payload.username.strip().lower()
-    ip = request.client.host if request.client else "unknown"
-    await check_brute_force(db, ip, uname)
+    ip = _client_ip(request)
+    # Key by username only - IP is unreliable behind K8s ingress and the intent
+    # is to protect the account, not to lock out per-IP.
+    await check_brute_force(db, "any", uname)
     user = await db.users.find_one({"username": uname})
     if not user or not verify_password(payload.password, user["password_hash"]):
-        await register_failed_attempt(db, ip, uname)
+        await register_failed_attempt(db, "any", uname)
         raise HTTPException(401, detail="Benutzername oder Passwort falsch")
-    await clear_failed_attempts(db, ip, uname)
+    await clear_failed_attempts(db, "any", uname)
     user_id = str(user["_id"])
     token = create_access_token(user_id, uname)
     set_auth_cookie(response, token)
@@ -508,6 +521,11 @@ async def leaderboard(sort: str = "level"):
     return {"entries": result, "sort": sort}
 
 
+@api.get("/health")
+async def health():
+    return {"status": "ok"}
+
+
 # --------------------- Router registration ---------------------
 app.include_router(api)
 
@@ -551,8 +569,3 @@ async def startup():
 @app.on_event("shutdown")
 async def shutdown():
     client.close()
-
-
-@api.get("/health")
-async def health():
-    return {"status": "ok"}
