@@ -1,0 +1,58 @@
+{
+  "summary": "Full backend + frontend test of Spedition Tycoon MVP. Backend: 23/25 pytest tests pass; 2 real bugs uncovered in brute-force protection. Frontend: all 8 tabs load, dashboard/orders/fleet/drivers/map/world/leaderboard and logout flows verified with admin credentials. UI in German with dark petrol/amber theme renders correctly.",
+  "backend_issues": {
+    "critical": [
+      {
+        "endpoint": "POST /api/auth/login (brute-force path)",
+        "issue": "TypeError: can't subtract offset-naive and offset-aware datetimes at auth.py:86. When failed-login attempts reach 5 for a given identifier, the check_brute_force() comparison `now - last` crashes because MongoDB returns naive datetimes while `now = datetime.now(timezone.utc)` is aware. Any 6th login attempt then returns HTTP 500 instead of 429 lockout. Root cause: last_attempt read from DB is naive UTC; needs `.replace(tzinfo=timezone.utc)` or store epoch seconds.",
+        "priority": "CRITICAL"
+      },
+      {
+        "endpoint": "POST /api/auth/login (brute-force identifier)",
+        "issue": "Brute-force lockout is INEFFECTIVE behind Kubernetes ingress. `request.client.host` returns the LB peer IP (e.g. 10.79.138.194 or 10.79.138.198) which rotates per request across multiple ingress replicas. Counters therefore split across different identifier keys and never reach the 5-attempt threshold. Verified in DB: same username had counters spread across two IPs (5 and 2). Fix: honor X-Forwarded-For header or key lockout by username only.",
+        "priority": "HIGH"
+      }
+    ],
+    "minor": [
+      {"endpoint": "GET /api/health", "issue": "Route decorated AFTER app.include_router(api) at server.py:512 - never registered, returns 404. Move health route above include_router."},
+      {"endpoint": "GET /api/game/state (initial)", "issue": "Newly-registered users sometimes receive 11 orders instead of documented 12 (2 of 3 sampled users had 11). Possible race in _refresh_orders_if_needed or silent insert loss. Not blocking - order gameplay still works."},
+      {"endpoint": "Pydantic validation errors", "issue": "Field validation errors (min_length etc.) return 422 while custom checks return 400 – inconsistent error contract; frontend already handles both but worth aligning."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Login page", "issues": ["Honeypot hidden input has type=text (visually hidden via css) - matches broad selectors like `input[type=text]` in automation; not a user-visible bug."]}
+    ]
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_spedition.py",
+    "/app/test_reports/pytest/pytest_results.xml"
+  ],
+  "action_items": [
+    "FIX auth.py:86 - make datetime comparison timezone-safe (either .replace(tzinfo=timezone.utc) on the stored value or store timestamps as float epoch)",
+    "FIX brute-force identifier - use X-Forwarded-For (first hop) or key by username only; current IP-based approach is bypassable behind ingress",
+    "MOVE @api.get('/health') definition ABOVE app.include_router(api) at server.py so /api/health returns 200 instead of 404",
+    "INVESTIGATE order-count drift (11 vs 12) on freshly registered users - possible race in _refresh_orders_if_needed"
+  ],
+  "critical_code_review_comments": [
+    "auth.py:86 naive vs aware datetime bug - CRITICAL - triggers 500 on legitimate 6th+ login attempt",
+    "server.py: health endpoint registered after include_router - route missing",
+    "server.py: brute-force identifier keyed on request.client.host which is the LB IP - ineffective in K8s",
+    "server.py: gold_loan endpoint accepts raw dict (`body: dict`) instead of a Pydantic model - inconsistent with other endpoints and skips validation",
+    "server.py accept_order: same - `body: dict` instead of a Pydantic model",
+    "game_logic.new_player_state / player_to_public: seed and public shape work correctly; no _id leaks noted",
+    "CORS_ORIGINS defaults to '*' with allow_credentials=True which browsers reject - .env sets '*' explicitly; must be specific origins for production"
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_spedition.py (new comprehensive pytest suite - 25 tests covering auth, brute-force, player init, orders, trip flow, trucks, drivers, world, leaderboard, gold loan, trip completion)"
+  ],
+  "success_rate": {"backend": "92% (23/25)", "frontend": "100% (all critical flows pass)"},
+  "test_credentials": "admin / admin123 (verified working). Register endpoint also verified with dynamic test_<rand> users.",
+  "seed_data_creation": "Tests create ~20 test_<rand> users in DB. Admin seed on startup verified. Not cleaned up between runs (fine for isolated fixtures).",
+  "retest_needed": true,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Backend pytest suite is /app/backend/tests/test_spedition.py - reusable. Uses REACT_APP_BACKEND_URL. Two known failing tests target real backend bugs (brute-force datetime + lockout ineffective) that must be fixed by main agent. After fix, re-run: `python -m pytest backend/tests/test_spedition.py -v`. Frontend UI covered fully - no known issues. Data-testids are well-populated across all panels.",
+  "rca_of_the_issue": "1) Brute-force TypeError: MongoDB motor returns datetime objects without tzinfo. auth.py stores `now = datetime.now(timezone.utc)` (aware) but reads them back naive. When rec.count>=5, the code does `(now - last).total_seconds()` and crashes with 'can't subtract offset-naive and offset-aware datetimes'. Fix: `last = last.replace(tzinfo=timezone.utc) if last.tzinfo is None else last` before subtraction. 2) Lockout ineffective: In Kubernetes, multiple ingress pods forward with their own source IP so counters split. Fix: use `request.headers.get('X-Forwarded-For', '').split(',')[0].strip() or request.client.host` OR simply key lockout by username. 3) /api/health 404: route decoration after include_router. Fix by moving `@api.get('/health')` above `app.include_router(api)`."
+}

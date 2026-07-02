@@ -1,89 +1,558 @@
-from fastapi import FastAPI, APIRouter
+"""Spedition Tycoon - FastAPI backend server."""
 from dotenv import load_dotenv
-from starlette.middleware.cors import CORSMiddleware
-from motor.motor_asyncio import AsyncIOMotorClient
-import os
-import logging
 from pathlib import Path
-from pydantic import BaseModel, Field, ConfigDict
-from typing import List
-import uuid
-from datetime import datetime, timezone
-
 
 ROOT_DIR = Path(__file__).parent
-load_dotenv(ROOT_DIR / '.env')
+load_dotenv(ROOT_DIR / ".env")
 
-# MongoDB connection
-mongo_url = os.environ['MONGO_URL']
+import os
+import re
+import logging
+import asyncio
+from datetime import datetime, timezone
+
+from fastapi import FastAPI, APIRouter, HTTPException, Request, Response, Depends
+from starlette.middleware.cors import CORSMiddleware
+from motor.motor_asyncio import AsyncIOMotorClient
+from pydantic import BaseModel, Field
+from bson import ObjectId
+
+from auth import (
+    hash_password,
+    verify_password,
+    create_access_token,
+    set_auth_cookie,
+    clear_auth_cookie,
+    get_current_user as _get_current_user,
+    check_brute_force,
+    register_failed_attempt,
+    clear_failed_attempts,
+)
+from game_data import COUNTRIES, TRUCK_TYPES, CARGO_TYPES, GAME_CONFIG as G, all_cities
+from game_logic import (
+    new_player_state,
+    new_truck,
+    starter_driver,
+    generate_orders,
+    generate_driver_applicants,
+    start_trip,
+    complete_trip,
+    is_trip_complete,
+    trip_progress,
+    upgrade_cost,
+    compute_truck_speed,
+    compute_truck_capacity,
+    player_to_public,
+    now_ts,
+    now_iso,
+    haversine,
+    city_coords,
+    city_country,
+    CITIES,
+)
+
+logger = logging.getLogger("spedition")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s - %(message)s")
+
+# Mongo
+mongo_url = os.environ["MONGO_URL"]
 client = AsyncIOMotorClient(mongo_url)
-db = client[os.environ['DB_NAME']]
+db = client[os.environ["DB_NAME"]]
 
-# Create the main app without a prefix
-app = FastAPI()
-
-# Create a router with the /api prefix
-api_router = APIRouter(prefix="/api")
+app = FastAPI(title="Spedition Tycoon API")
+api = APIRouter(prefix="/api")
 
 
-# Define Models
-class StatusCheck(BaseModel):
-    model_config = ConfigDict(extra="ignore")  # Ignore MongoDB's _id field
-    
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+# --------------------- Dependency ---------------------
+async def get_current_user(request: Request) -> dict:
+    return await _get_current_user(request, db)
 
-class StatusCheckCreate(BaseModel):
-    client_name: str
 
-# Add your routes to the router instead of directly to app
-@api_router.get("/")
-async def root():
-    return {"message": "Hello World"}
+async def get_player(user_id: str) -> dict:
+    p = await db.players.find_one({"user_id": user_id})
+    if not p:
+        raise HTTPException(404, detail="Spielstand nicht gefunden")
+    return p
 
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.model_dump()
-    status_obj = StatusCheck(**status_dict)
-    
-    # Convert to dict and serialize datetime to ISO string for MongoDB
-    doc = status_obj.model_dump()
-    doc['timestamp'] = doc['timestamp'].isoformat()
-    
-    _ = await db.status_checks.insert_one(doc)
-    return status_obj
 
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks():
-    # Exclude MongoDB's _id field from the query results
-    status_checks = await db.status_checks.find({}, {"_id": 0}).to_list(1000)
-    
-    # Convert ISO string timestamps back to datetime objects
-    for check in status_checks:
-        if isinstance(check['timestamp'], str):
-            check['timestamp'] = datetime.fromisoformat(check['timestamp'])
-    
-    return status_checks
+async def save_player(player: dict):
+    _id = player.get("_id")
+    doc = {k: v for k, v in player.items() if k != "_id"}
+    if _id:
+        await db.players.update_one({"_id": _id}, {"$set": doc})
+    else:
+        await db.players.insert_one(doc)
 
-# Include the router in the main app
-app.include_router(api_router)
 
+# --------------------- Auth Models ---------------------
+class RegisterIn(BaseModel):
+    username: str = Field(..., min_length=3, max_length=24)
+    password: str = Field(..., min_length=6, max_length=100)
+    company_name: str = Field(..., min_length=2, max_length=40)
+    honeypot: str = ""
+
+
+class LoginIn(BaseModel):
+    username: str
+    password: str
+    honeypot: str = ""
+
+
+# --------------------- Auth Endpoints ---------------------
+@api.post("/auth/register")
+async def register(payload: RegisterIn, request: Request, response: Response):
+    if payload.honeypot:
+        raise HTTPException(400, detail="Ungültige Anfrage")
+    uname = payload.username.strip().lower()
+    if not re.match(r"^[a-z0-9_.-]{3,24}$", uname):
+        raise HTTPException(400, detail="Benutzername darf nur Kleinbuchstaben, Ziffern und ._- enthalten (3-24 Zeichen)")
+    existing = await db.users.find_one({"username": uname})
+    if existing:
+        raise HTTPException(400, detail="Benutzername ist bereits vergeben")
+    user_doc = {
+        "username": uname,
+        "password_hash": hash_password(payload.password),
+        "role": "user",
+        "created_at": datetime.now(timezone.utc),
+    }
+    result = await db.users.insert_one(user_doc)
+    user_id = str(result.inserted_id)
+    # Create player state
+    player = new_player_state(user_id, uname, payload.company_name.strip())
+    await db.players.insert_one(player)
+    # Set token
+    token = create_access_token(user_id, uname)
+    set_auth_cookie(response, token)
+    return {
+        "id": user_id,
+        "username": uname,
+        "company_name": payload.company_name.strip(),
+        "role": "user",
+    }
+
+
+@api.post("/auth/login")
+async def login(payload: LoginIn, request: Request, response: Response):
+    if payload.honeypot:
+        raise HTTPException(400, detail="Ungültige Anfrage")
+    uname = payload.username.strip().lower()
+    ip = request.client.host if request.client else "unknown"
+    await check_brute_force(db, ip, uname)
+    user = await db.users.find_one({"username": uname})
+    if not user or not verify_password(payload.password, user["password_hash"]):
+        await register_failed_attempt(db, ip, uname)
+        raise HTTPException(401, detail="Benutzername oder Passwort falsch")
+    await clear_failed_attempts(db, ip, uname)
+    user_id = str(user["_id"])
+    token = create_access_token(user_id, uname)
+    set_auth_cookie(response, token)
+    player = await db.players.find_one({"user_id": user_id})
+    return {
+        "id": user_id,
+        "username": uname,
+        "company_name": player.get("company_name") if player else uname,
+        "role": user.get("role", "user"),
+    }
+
+
+@api.post("/auth/logout")
+async def logout(response: Response, user: dict = Depends(get_current_user)):
+    clear_auth_cookie(response)
+    return {"ok": True}
+
+
+@api.get("/auth/me")
+async def me(user: dict = Depends(get_current_user)):
+    player = await db.players.find_one({"user_id": user["id"]})
+    return {
+        "id": user["id"],
+        "username": user["username"],
+        "company_name": player.get("company_name") if player else user["username"],
+        "role": user.get("role", "user"),
+    }
+
+
+# --------------------- Game constants ---------------------
+@api.get("/game/constants")
+async def get_constants():
+    return {
+        "countries": COUNTRIES,
+        "truck_types": TRUCK_TYPES,
+        "cargo_types": CARGO_TYPES,
+        "config": G,
+    }
+
+
+# --------------------- Game state ---------------------
+async def _process_completed_trips(player: dict) -> list[dict]:
+    """Auto-complete any trips that finished silently is disabled - we require explicit collect."""
+    return []
+
+
+async def _refresh_orders_if_needed(player: dict, force: bool = False):
+    count = await db.orders.count_documents({"user_id": player["user_id"], "consumed": False})
+    if count < 6 or force:
+        # Remove expired orders
+        now = now_ts()
+        await db.orders.delete_many({"user_id": player["user_id"], "consumed": False, "expires_at": {"$lt": now}})
+        remaining = await db.orders.count_documents({"user_id": player["user_id"], "consumed": False})
+        needed = G["max_open_orders"] - remaining
+        if needed > 0:
+            new = generate_orders(player, needed)
+            for o in new:
+                o["user_id"] = player["user_id"]
+                o["consumed"] = False
+            if new:
+                await db.orders.insert_many(new)
+
+
+@api.get("/game/state")
+async def game_state(user: dict = Depends(get_current_user)):
+    player = await get_player(user["id"])
+    # Ensure driver market
+    if now_ts() - player.get("last_market_refresh", 0) > 300:
+        applicants = generate_driver_applicants(G["driver_market_size"])
+        player["driver_market"] = applicants
+        player["last_market_refresh"] = now_ts()
+        await save_player(player)
+    await _refresh_orders_if_needed(player)
+    orders_docs = await db.orders.find({"user_id": user["id"], "consumed": False}).to_list(50)
+    for o in orders_docs:
+        o.pop("_id", None)
+    return {
+        "player": player_to_public(player),
+        "orders": orders_docs,
+        "driver_market": player.get("driver_market", []),
+        "server_time": now_ts(),
+    }
+
+
+# --------------------- Orders ---------------------
+@api.post("/orders/{order_id}/accept")
+async def accept_order(order_id: str, body: dict, user: dict = Depends(get_current_user)):
+    truck_id = body.get("truck_id")
+    if not truck_id:
+        raise HTTPException(400, detail="truck_id fehlt")
+    player = await get_player(user["id"])
+    order = await db.orders.find_one({"id": order_id, "user_id": user["id"], "consumed": False})
+    if not order:
+        raise HTTPException(404, detail="Auftrag nicht mehr verfügbar")
+    truck = next((t for t in player["trucks"] if t["id"] == truck_id), None)
+    if not truck:
+        raise HTTPException(404, detail="LKW nicht gefunden")
+    if truck.get("trip"):
+        raise HTTPException(400, detail="LKW ist bereits unterwegs")
+    if not truck.get("driver"):
+        raise HTTPException(400, detail="LKW hat keinen Fahrer")
+    if truck["cargo_type"] != order["cargo_type"]:
+        raise HTTPException(400, detail="LKW-Typ passt nicht zur Frachtart")
+    if truck["condition"] < 15:
+        raise HTTPException(400, detail="LKW zu beschädigt - bitte reparieren")
+    # start trip
+    start_trip(player, truck, order)
+    # mark order consumed
+    await db.orders.update_one({"id": order_id, "user_id": user["id"]}, {"$set": {"consumed": True}})
+    await save_player(player)
+    return {"ok": True, "trip": truck["trip"]}
+
+
+@api.post("/orders/refresh")
+async def refresh_orders(user: dict = Depends(get_current_user)):
+    player = await get_player(user["id"])
+    # Cost: small refresh cost 500€ optional; free for MVP
+    await db.orders.delete_many({"user_id": user["id"], "consumed": False})
+    await _refresh_orders_if_needed(player, force=True)
+    return {"ok": True}
+
+
+# --------------------- Trucks: collect, buy, upgrade, repair, sell ---------------------
+@api.post("/trucks/{truck_id}/collect")
+async def collect_trip(truck_id: str, user: dict = Depends(get_current_user)):
+    player = await get_player(user["id"])
+    truck = next((t for t in player["trucks"] if t["id"] == truck_id), None)
+    if not truck:
+        raise HTTPException(404, detail="LKW nicht gefunden")
+    if not truck.get("trip"):
+        raise HTTPException(400, detail="Kein aktiver Trip")
+    if not is_trip_complete(truck["trip"]):
+        raise HTTPException(400, detail="Trip noch nicht abgeschlossen")
+    summary = complete_trip(player, truck)
+    await save_player(player)
+    return {"ok": True, "summary": summary}
+
+
+@api.post("/trucks/{truck_id}/skip")
+async def skip_trip(truck_id: str, user: dict = Depends(get_current_user)):
+    player = await get_player(user["id"])
+    if player["gold"] < 10:
+        raise HTTPException(400, detail="Nicht genug Gold (10 benötigt)")
+    truck = next((t for t in player["trucks"] if t["id"] == truck_id), None)
+    if not truck or not truck.get("trip"):
+        raise HTTPException(400, detail="Kein aktiver Trip")
+    player["gold"] -= 10
+    # force finish
+    truck["trip"]["started_at"] = now_ts() - truck["trip"]["duration_sec"]
+    summary = complete_trip(player, truck)
+    await save_player(player)
+    return {"ok": True, "summary": summary}
+
+
+class BuyTruckIn(BaseModel):
+    type: str
+
+
+@api.post("/trucks/buy")
+async def buy_truck(payload: BuyTruckIn, user: dict = Depends(get_current_user)):
+    player = await get_player(user["id"])
+    if payload.type not in TRUCK_TYPES:
+        raise HTTPException(400, detail="Ungültiger LKW-Typ")
+    tt = TRUCK_TYPES[payload.type]
+    if player["level"] < tt["unlock_level"]:
+        raise HTTPException(400, detail=f"Level {tt['unlock_level']} benötigt")
+    if len(player["trucks"]) >= G["max_trucks"]:
+        raise HTTPException(400, detail=f"Maximale Flottengröße erreicht ({G['max_trucks']})")
+    if player["balance"] < tt["base_price"]:
+        raise HTTPException(400, detail="Nicht genug Guthaben")
+    player["balance"] -= tt["base_price"]
+    player["trucks"].append(new_truck(payload.type, assigned_driver=None))
+    await save_player(player)
+    return {"ok": True}
+
+
+class UpgradeIn(BaseModel):
+    kind: str  # "speed" | "capacity"
+
+
+@api.post("/trucks/{truck_id}/upgrade")
+async def upgrade_truck(truck_id: str, payload: UpgradeIn, user: dict = Depends(get_current_user)):
+    player = await get_player(user["id"])
+    truck = next((t for t in player["trucks"] if t["id"] == truck_id), None)
+    if not truck:
+        raise HTTPException(404, detail="LKW nicht gefunden")
+    if truck.get("trip"):
+        raise HTTPException(400, detail="Nicht während einer Fahrt")
+    if payload.kind not in ("speed", "capacity"):
+        raise HTTPException(400, detail="kind muss speed oder capacity sein")
+    field = f"{payload.kind}_upgrade"
+    if truck[field] >= G["upgrade_max_stage"]:
+        raise HTTPException(400, detail="Maximalstufe erreicht")
+    cost = upgrade_cost(truck, payload.kind)
+    if player["balance"] < cost:
+        raise HTTPException(400, detail="Nicht genug Guthaben")
+    player["balance"] -= cost
+    truck[field] += 1
+    await save_player(player)
+    return {"ok": True, "new_stage": truck[field]}
+
+
+@api.post("/trucks/{truck_id}/repair")
+async def repair_truck(truck_id: str, user: dict = Depends(get_current_user)):
+    player = await get_player(user["id"])
+    truck = next((t for t in player["trucks"] if t["id"] == truck_id), None)
+    if not truck:
+        raise HTTPException(404, detail="LKW nicht gefunden")
+    if truck.get("trip"):
+        raise HTTPException(400, detail="Nicht während einer Fahrt")
+    missing = 100.0 - truck["condition"]
+    cost = int(missing * G["repair_cost_per_percent"])
+    if cost <= 0:
+        return {"ok": True, "cost": 0}
+    if player["balance"] < cost:
+        raise HTTPException(400, detail="Nicht genug Guthaben")
+    player["balance"] -= cost
+    truck["condition"] = 100.0
+    await save_player(player)
+    return {"ok": True, "cost": cost}
+
+
+@api.post("/trucks/{truck_id}/sell")
+async def sell_truck(truck_id: str, user: dict = Depends(get_current_user)):
+    player = await get_player(user["id"])
+    if len(player["trucks"]) <= 1:
+        raise HTTPException(400, detail="Der letzte LKW kann nicht verkauft werden")
+    truck = next((t for t in player["trucks"] if t["id"] == truck_id), None)
+    if not truck:
+        raise HTTPException(404, detail="LKW nicht gefunden")
+    if truck.get("trip"):
+        raise HTTPException(400, detail="Nicht während einer Fahrt")
+    tt = TRUCK_TYPES[truck["type"]]
+    refund = int(tt["base_price"] * G["sell_truck_ratio"])
+    player["balance"] += refund
+    player["trucks"] = [t for t in player["trucks"] if t["id"] != truck_id]
+    await save_player(player)
+    return {"ok": True, "refund": refund}
+
+
+class AssignDriverIn(BaseModel):
+    driver_id: str  # driver's id (from driver market or existing)
+
+
+@api.post("/trucks/{truck_id}/assign-driver")
+async def assign_driver(truck_id: str, payload: AssignDriverIn, user: dict = Depends(get_current_user)):
+    player = await get_player(user["id"])
+    truck = next((t for t in player["trucks"] if t["id"] == truck_id), None)
+    if not truck:
+        raise HTTPException(404, detail="LKW nicht gefunden")
+    if truck.get("trip"):
+        raise HTTPException(400, detail="Nicht während einer Fahrt")
+    # Try find driver among applicants (needs hiring) or existing
+    applicants = player.get("driver_market", [])
+    d = next((a for a in applicants if a["id"] == payload.driver_id), None)
+    if d:
+        # hire from market
+        hire_fee = d["wage"] * 40
+        if player["balance"] < hire_fee:
+            raise HTTPException(400, detail=f"Handgeld {hire_fee} € nicht gedeckt")
+        player["balance"] -= hire_fee
+        driver = {
+            "id": d["id"],
+            "name": d["name"],
+            "license_class": d["license_class"],
+            "experience": d["experience"],
+            "style": d["style"],
+            "wage": d["wage"],
+            "deliveries_since_raise": 0,
+            "hired_at": now_iso(),
+        }
+        # remove from market
+        player["driver_market"] = [a for a in applicants if a["id"] != payload.driver_id]
+        # if truck already has driver, that driver goes to bench (removed for MVP)
+        truck["driver"] = driver
+        await save_player(player)
+        return {"ok": True, "hired": True, "hire_fee": hire_fee}
+    raise HTTPException(404, detail="Fahrer nicht im Bewerbermarkt")
+
+
+@api.post("/drivers/refresh-market")
+async def refresh_driver_market(user: dict = Depends(get_current_user)):
+    player = await get_player(user["id"])
+    player["driver_market"] = generate_driver_applicants(G["driver_market_size"])
+    player["last_market_refresh"] = now_ts()
+    await save_player(player)
+    return {"ok": True}
+
+
+# --------------------- Countries / cities ---------------------
+class UnlockCountryIn(BaseModel):
+    code: str
+
+
+@api.post("/world/unlock-country")
+async def unlock_country(payload: UnlockCountryIn, user: dict = Depends(get_current_user)):
+    if payload.code not in COUNTRIES:
+        raise HTTPException(400, detail="Land unbekannt")
+    player = await get_player(user["id"])
+    if payload.code in player["unlocked_countries"]:
+        raise HTTPException(400, detail="Land bereits freigeschaltet")
+    if player["level"] < 3:
+        raise HTTPException(400, detail="Level 3 benötigt")
+    if player["balance"] < G["country_unlock_fee"]:
+        raise HTTPException(400, detail="Nicht genug Guthaben")
+    player["balance"] -= G["country_unlock_fee"]
+    player["unlocked_countries"].append(payload.code)
+    # add first city free
+    first_city = list(COUNTRIES[payload.code]["cities"].keys())[0]
+    if first_city not in player["unlocked_cities"]:
+        player["unlocked_cities"].append(first_city)
+    await save_player(player)
+    return {"ok": True, "first_city": first_city}
+
+
+class UnlockCityIn(BaseModel):
+    city: str
+
+
+@api.post("/world/unlock-city")
+async def unlock_city(payload: UnlockCityIn, user: dict = Depends(get_current_user)):
+    if payload.city not in CITIES:
+        raise HTTPException(400, detail="Stadt unbekannt")
+    country = city_country(payload.city)
+    player = await get_player(user["id"])
+    if country not in player["unlocked_countries"]:
+        raise HTTPException(400, detail="Land nicht freigeschaltet")
+    if payload.city in player["unlocked_cities"]:
+        raise HTTPException(400, detail="Stadt bereits freigeschaltet")
+    if player["balance"] < G["city_unlock_fee"]:
+        raise HTTPException(400, detail="Nicht genug Guthaben")
+    player["balance"] -= G["city_unlock_fee"]
+    player["unlocked_cities"].append(payload.city)
+    await save_player(player)
+    return {"ok": True}
+
+
+# --------------------- Gold operations ---------------------
+@api.post("/gold/loan")
+async def gold_loan(body: dict, user: dict = Depends(get_current_user)):
+    amount = int(body.get("gold", 1))
+    if amount < 1:
+        raise HTTPException(400, detail="Mindestens 1 Gold")
+    player = await get_player(user["id"])
+    if player["gold"] < amount:
+        raise HTTPException(400, detail="Nicht genug Gold")
+    player["gold"] -= amount
+    player["balance"] += amount * 5000
+    await save_player(player)
+    return {"ok": True, "credited": amount * 5000}
+
+
+# --------------------- Leaderboard ---------------------
+@api.get("/leaderboard")
+async def leaderboard(sort: str = "level"):
+    key_map = {"level": "level", "profit": "profit_total", "deliveries": "deliveries_total"}
+    key = key_map.get(sort, "level")
+    docs = await db.players.find({}, {"company_name": 1, "username": 1, "level": 1, "profit_total": 1, "deliveries_total": 1, "balance": 1}).sort(key, -1).limit(50).to_list(50)
+    result = []
+    for d in docs:
+        d.pop("_id", None)
+        result.append(d)
+    return {"entries": result, "sort": sort}
+
+
+# --------------------- Router registration ---------------------
+app.include_router(api)
+
+# --------------------- CORS ---------------------
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,
-    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
+    allow_origins=os.environ.get("CORS_ORIGINS", "*").split(","),
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["*"],
 )
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
+
+# --------------------- Startup ---------------------
+@app.on_event("startup")
+async def startup():
+    await db.users.create_index("username", unique=True)
+    await db.players.create_index("user_id", unique=True)
+    await db.orders.create_index([("user_id", 1), ("consumed", 1)])
+    await db.login_attempts.create_index("identifier")
+    # Seed admin
+    admin_username = "admin"
+    admin_password = os.environ.get("ADMIN_PASSWORD", "admin123")
+    existing = await db.users.find_one({"username": admin_username})
+    if not existing:
+        result = await db.users.insert_one({
+            "username": admin_username,
+            "password_hash": hash_password(admin_password),
+            "role": "admin",
+            "created_at": datetime.now(timezone.utc),
+        })
+        # create player state for admin too
+        admin_id = str(result.inserted_id)
+        if not await db.players.find_one({"user_id": admin_id}):
+            player = new_player_state(admin_id, admin_username, "Admin Logistics")
+            await db.players.insert_one(player)
+    logger.info("Startup complete")
+
 
 @app.on_event("shutdown")
-async def shutdown_db_client():
+async def shutdown():
     client.close()
+
+
+@api.get("/health")
+async def health():
+    return {"status": "ok"}
