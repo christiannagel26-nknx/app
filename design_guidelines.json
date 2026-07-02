@@ -1,0 +1,101 @@
+{
+  "project": "Spedition Tycoon",
+  "theme": "Dark Theme (Tactical Asphalt & Amber)",
+  "archetype": "Archetype 2: Performance Pro (Modified)",
+  "core_design_principles": [
+    "Dark mode first: Petrol/Asphalt backgrounds with high-contrast amber alerts.",
+    "Terminal/Tactical aesthetic: Sharp edges, minimal border radii, dense information.",
+    "Cinema-worthy feedback: Emphasize numbers going up (money, XP) with motion.",
+    "Modular Dashboard: Left sidebar for main navigation, top bar for global stats, contextual sub-panels in the main view."
+  ],
+  "colors": {
+    "background_base": "#090B10",
+    "background_surface": "#12161F",
+    "background_surface_hover": "#1C222E",
+    "primary_amber": "#FFB000",
+    "primary_amber_glow": "rgba(255, 176, 0, 0.3)",
+    "secondary_petrol": "#0F4C5C",
+    "text_main": "#F8FAFC",
+    "text_muted": "#94A3B8",
+    "border_default": "#1E293B",
+    "border_focus": "#FFB000",
+    "success": "#10B981",
+    "danger": "#EF4444"
+  },
+  "typography": {
+    "headings": {
+      "font": "Space Grotesk, sans-serif",
+      "classes": "font-bold tracking-tight text-white",
+      "h1": "text-4xl sm:text-5xl tracking-tighter",
+      "h2": "text-2xl sm:text-3xl",
+      "h3": "text-xl sm:text-2xl"
+    },
+    "body_and_data": {
+      "font": "JetBrains Mono, monospace",
+      "base": "text-base text-slate-300",
+      "small": "text-sm text-slate-400",
+      "metrics": "text-xl sm:text-2xl font-bold text-amber-500 tracking-tight",
+      "uppercase_labels": "text-xs font-bold uppercase tracking-[0.2em] text-slate-500"
+    }
+  },
+  "layout_and_spacing": {
+    "dashboard_grid": "grid-cols-1 md:grid-cols-3 lg:grid-cols-4 gap-4 sm:gap-6",
+    "bento_spans": {
+      "map_hero": "col-span-1 md:col-span-2 lg:col-span-3 row-span-2",
+      "stats_widget": "col-span-1",
+      "tall_list": "col-span-1 row-span-2"
+    },
+    "container_padding": "p-6 sm:p-8",
+    "border_radius": "rounded-sm"
+  },
+  "components": {
+    "buttons": {
+      "primary": "bg-amber-500 text-black hover:bg-amber-400 border border-amber-600 rounded-sm font-mono font-bold uppercase tracking-wider px-6 py-3 shadow-[0_0_15px_rgba(255,176,0,0.4)] transition-all",
+      "secondary": "bg-[#1C222E] text-white hover:bg-[#2A3441] border border-slate-700 rounded-sm font-mono uppercase tracking-wide px-4 py-2 transition-all",
+      "danger": "bg-red-900/50 text-red-400 border border-red-800 rounded-sm hover:bg-red-900/80 transition-all"
+    },
+    "panels": "bg-[#12161F] border border-slate-800 rounded-sm p-4 relative overflow-hidden group",
+    "data_tables": "w-full text-left text-sm font-mono text-slate-300 border-collapse [&_th]:border-b [&_th]:border-slate-800 [&_th]:py-3 [&_th]:text-slate-500 [&_td]:py-3 [&_td]:border-b [&_td]:border-slate-800/50",
+    "progress_bars": "h-2 bg-slate-800 rounded-full overflow-hidden [&>div]:bg-amber-500 [&>div]:shadow-[0_0_10px_rgba(255,176,0,0.8)]",
+    "map": "Leaflet with CartoDB Dark Matter tiles. Custom markers for trucks."
+  },
+  "motion": {
+    "numbers": "Framer Motion 'useSpring' for counting up balance/XP.",
+    "floating_text": "AnimatePresence with y:-20, opacity:0 for '+€' floating above trucks/orders.",
+    "hover": "Translate-y-[-2px], border-amber-500/50 on interactive cards.",
+    "celebration": "react-confetti on level-up modals."
+  },
+  "media": {
+    "icons": {
+      "library": "@phosphor-icons/react",
+      "usage": "Use Duotone weight for primary nav, Bold for metrics. Install via `yarn add @phosphor-icons/react`"
+    },
+    "images": [
+      {
+        "category": "hero_background",
+        "url": "https://images.pexels.com/photos/11053643/pexels-photo-11053643.jpeg",
+        "description": "Dark asphalt highway with semi-truck for login background."
+      },
+      {
+        "category": "driver_avatar",
+        "url": "https://images.pexels.com/photos/9816965/pexels-photo-9816965.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940",
+        "description": "Monochrome portrait for driver market."
+      }
+    ]
+  },
+  "accessibility": {
+    "testing": "All interactive and key informational elements MUST include a data-testid attribute in kebab-case based on role (e.g., data-testid='accept-freight-button').",
+    "contrast": "Ensure amber text (#FFB000) on asphalt background (#090B10) passes WCAG AA."
+  },
+  "instructions_to_main_agent": [
+    "Write code in .js / .jsx only. Do not use .tsx.",
+    "Install and use 'Space Grotesk' and 'JetBrains Mono' from Google Fonts in index.css.",
+    "Use Phosphor icons (@phosphor-icons/react) for all icons.",
+    "Install 'framer-motion' for UI animations (numbers counting up, floating text).",
+    "Install 'leaflet' and 'react-leaflet' for the Europe Map.",
+    "The primary dashboard layout MUST use the 'Control Room' grid strategy (dense bento box layout).",
+    "Avoid Shadcn 'Card' wrappers if they restrict raw Tailwind customization; use raw standard divs to achieve the tactical/terminal border aesthetics.",
+    "Implement a continuous global game loop for the idle-manager aspect (cost calculations, trip progress) using React Context or similar state management.",
+    "Include sound hooks (placeholder functions or Web Audio API) for cinema-worthy feedback."
+  ]
+}
