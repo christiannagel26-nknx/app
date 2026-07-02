@@ -16,7 +16,16 @@ export default function Orders() {
   const [pickTruckFor, setPickTruckFor] = useState(null);
 
   const p = state.player;
-  const orders = state.orders || [];
+  const orders = (state.orders || []).slice().sort((a, b) => {
+    // partner orders first, then express, then by payout desc
+    const pa = a.partner_id ? 0 : 1;
+    const pb = b.partner_id ? 0 : 1;
+    if (pa !== pb) return pa - pb;
+    const ea = a.express ? 0 : 1;
+    const eb = b.express ? 0 : 1;
+    if (ea !== eb) return ea - eb;
+    return b.payout - a.payout;
+  });
 
   const idleTrucks = p.trucks.filter((t) => !t.trip && t.driver && t.condition >= 15);
 

@@ -94,15 +94,15 @@ export default function Managers() {
                 {bank.tours_count} / {cfg.max_buffered_tours} Touren gepuffert
               </div>
             </div>
-            <button
-              onClick={collect}
-              disabled={bank.tours_count === 0}
-              className="btn-primary flex items-center gap-2"
-              data-testid="collect-managers-btn"
-            >
-              <CoinVertical size={16} weight="fill" />
-              Einsammeln
-            </button>
+          <button
+            onClick={collect}
+            disabled={bank.tours_count === 0}
+            className="btn-primary flex items-center gap-2"
+            data-testid="manager-collect-button"
+          >
+            <CoinVertical size={16} weight="fill" />
+            Einsammeln
+          </button>
           </div>
           <div className="progress-bar mb-2" style={{ height: "10px" }}>
             <div
@@ -136,7 +136,7 @@ export default function Managers() {
             className="btn-primary w-full flex items-center justify-center gap-2"
             disabled={!canHire}
             onClick={hire}
-            data-testid="hire-manager-btn"
+            data-testid="manager-hire-button"
           >
             Manager #{nextHireIndex} einstellen<br />
             <span className="text-xs">
@@ -151,7 +151,7 @@ export default function Managers() {
 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
         {managers.map((m) => (
-          <div key={m.id} className="panel p-4" data-testid={`manager-${m.id}`}>
+          <div key={m.id} className="panel p-4" data-testid={`manager-card-${m.id}`}>
             <div className="flex items-center gap-3">
               <div className="w-11 h-11 flex items-center justify-center bg-[#0f4c5c] rounded-sm">
                 <UserGear size={22} weight="duotone" color="#ffb000" />

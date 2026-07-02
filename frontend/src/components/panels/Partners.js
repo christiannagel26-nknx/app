@@ -143,7 +143,7 @@ export default function Partners() {
                     className="btn-primary flex-1"
                     disabled={!partner.unlocked || p.balance < stageCfg.fee}
                     onClick={() => sign(partner.id)}
-                    data-testid={`sign-${partner.id}`}
+                    data-testid={`partner-sign-${partner.id}`}
                   >
                     {!partner.unlocked
                       ? "Gesperrt"
@@ -157,7 +157,7 @@ export default function Partners() {
                   disabled={!partner.unlocked || active || satPct < 70 || partner.stage >= 5}
                   onClick={() => upgrade(partner.id)}
                   title="Ab 70% Zufriedenheit"
-                  data-testid={`upgrade-${partner.id}`}
+                  data-testid={`partner-upgrade-${partner.id}`}
                 >
                   <ArrowUp size={13} weight="bold" />
                   Aufstufen
